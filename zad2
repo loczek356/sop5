@@ -1,0 +1,210 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SIZE 16
+
+#define ERR(source) \
+(fprintf(stderr, "%s:%d\n", __FILE__, __LINE__), perror(source), kill(0, SIGKILL), exit(EXIT_FAILURE))
+
+void msleep(unsigned int milisec) {
+    time_t sec = (int) (milisec / 1000);
+    milisec = milisec - (sec * 1000);
+    struct timespec req = {0};
+    req.tv_sec = sec;
+    req.tv_nsec = milisec * 1000000L;
+    if (nanosleep(&req, &req))
+        ERR("nanosleep");
+}
+
+void usage(char *name) {
+    fprintf(stderr, "USAGE: %s n m\n", name);
+    fprintf(stderr,
+            "n- num of players 2 to 5\n");
+    fprintf(stderr, "m- num of cards 5 to 10\n");
+    exit(EXIT_FAILURE);
+}
+
+
+void sethandler(void (*f)(int), int sigNo) {
+    struct sigaction act;
+    memset(&act, 0, sizeof(struct sigaction));
+    act.sa_handler = f;
+    if (-1 == sigaction(sigNo, &act, NULL))
+        ERR("sigaction");
+}
+
+void sig_pipe(int sig) {
+}
+
+void work(int fromServer, int toServer, unsigned int seed, int m) {
+    int sum = 0;
+    int cards[10];
+    char buffer[SIZE];
+
+    for (int i = 0; i < m; i++) {
+        cards[i] = i + 1;
+    }
+    for (int i = m; i < 10; i++) {
+        cards[i] = -1;
+    }
+    for (int j = 0; j < m; j++) {
+        if (read(fromServer, buffer,SIZE) < 0) {
+            ERR("read");
+        }
+        if (strstr(buffer, "new_round") != NULL) {
+            if (rand_r(&seed) % 20 == 0) {
+                exit(EXIT_SUCCESS);
+            }
+            int send = -1;
+            int nextCard;
+            while (send < 0) {
+                nextCard = rand_r(&seed) % m;
+                send = cards[nextCard];
+            }
+            cards[nextCard] = -1;
+            sprintf(buffer, "%015d", send);
+            if (write(toServer, buffer,SIZE) < 0) {
+                ERR("write");
+            }
+        }
+        if (read(fromServer, buffer,SIZE) < 0) {
+            ERR("read");
+        }
+        int points = atoi(buffer);
+        sum += points;
+    }
+}
+
+
+int main(int argc, char **argv) {
+    if (argc != 3)
+        usage(argv[0]);
+
+    int n = atoi(argv[1]);
+    int m = atoi(argv[2]);
+
+    if (n <= 2 || n > 5 || m <= 5 || m > 10)
+        usage(argv[0]);
+
+    srand(time(NULL));
+
+    sethandler(sig_pipe, SIGPIPE);
+
+    int fromServer[5][2];
+    int toServer[5][2];
+    unsigned int seeds[5];
+    int points[5] = {0};
+
+    for (int i = 0; i < n; i++) {
+        seeds[i] = rand();
+        pipe(fromServer[i]);
+        pipe(toServer[i]);
+    }
+
+    for (int i = 0; i < n; i++) {
+        switch (fork()) {
+            case 0:
+                for (int j = 0; j < n; j++) {
+                    close(fromServer[j][1]);
+                    close(toServer[j][0]);
+                    if (j != i) {
+                        close(fromServer[j][0]);
+                        close(toServer[j][1]);
+                    }
+                }
+                work(fromServer[i][0], toServer[i][1], seeds[i], m);
+                exit(EXIT_SUCCESS);
+            case -1:
+                perror("Fork:");
+                exit(EXIT_FAILURE);
+        }
+    }
+    for (int j = 0; j < n; j++) {
+        close(fromServer[j][0]);
+        close(toServer[j][1]);
+    }
+    char buffer[SIZE];
+    char newRoundMsg[SIZE];
+    sprintf(newRoundMsg, "%15s", "new_round");
+
+    for (int k = 0; k < m; k++) {
+        msleep(1000);
+        fprintf(stdout, "%s\n", newRoundMsg);
+
+        for (int i = 0; i < n; i++) {
+            if (write(fromServer[i][1], newRoundMsg,SIZE) < 0) {
+                if (errno != EPIPE) {
+                    ERR("write");
+                }
+            }
+        }
+        int currentCards[5];
+        for (int i = 0; i < n; i++) {
+            int red =read(toServer[i][0], buffer,SIZE);
+            if (red<0) {
+                ERR("read");
+            }
+            if (red == 0) {
+                sprintf(buffer, "%015d", -1);
+                points[i] = -1;
+            }
+            int got = atoi(buffer);
+            currentCards[i] = got;
+            printf("Got %d card from %d \n", got, i);
+        }
+        int highestCard = currentCards[0];
+        int winners = 0;
+        for (int i = 0; i < n; i++) {
+            if (currentCards[i] >= highestCard) {
+                highestCard = currentCards[i];
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            currentCards[i] -= highestCard;
+            if (currentCards[i] == 0) {
+                winners++;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            if (currentCards[i] == 0) {
+                points[i] += n / winners;
+                sprintf(buffer, "%015d", n / winners);
+                if (write(fromServer[i][1], buffer, 16) < 0) {
+                    if (errno != EPIPE) {
+                        ERR("write");
+                    }
+                }
+            } else {
+                sprintf(buffer, "%015d", 0);
+                if (write(fromServer[i][1], buffer, 16) < 0) {
+                    if (errno != EPIPE) {
+                        ERR("write");
+                    }
+                }
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        printf("Player %d has %d points\n", i, points[i]);
+    }
+
+
+    return 0;
+}
