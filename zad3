@@ -1,0 +1,193 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <fcntl.h>
+
+#define SIZE 16
+
+#define ERR(source) \
+(fprintf(stderr, "%s:%d\n", __FILE__, __LINE__), perror(source), kill(0, SIGKILL), exit(EXIT_FAILURE))
+
+void msleep(unsigned int milisec) {
+    time_t sec = (int) (milisec / 1000);
+    milisec = milisec - (sec * 1000);
+    struct timespec req = {0};
+    req.tv_sec = sec;
+    req.tv_nsec = milisec * 1000000L;
+    if (nanosleep(&req, &req))
+        ERR("nanosleep");
+}
+
+ssize_t readline(int fd, char *buf, size_t max_len) {
+    size_t total = 0;
+    char c;
+    while (total < max_len - 1) {
+        ssize_t n = read(fd, &c, 1);
+        if (n == 0) return total;
+        if (n < 0) return -1;
+
+        if (c == '\n') break;
+        buf[total++] = c;
+    }
+    buf[total] = '\0';
+    return total;
+}
+
+void usage(char *name) {
+    fprintf(stderr, "USAGE: %s n\n", name);
+    fprintf(stderr,
+            "n- num of players 3 to 20\n");
+    exit(EXIT_FAILURE);
+}
+
+
+void sethandler(void (*f)(int), int sigNo) {
+    struct sigaction act;
+    memset(&act, 0, sizeof(struct sigaction));
+    act.sa_handler = f;
+    if (-1 == sigaction(sigNo, &act, NULL))
+        ERR("sigaction");
+}
+
+void sig_pipe(int sig) {
+}
+
+void work(char *fifoname, char *teacher, unsigned int seed) {
+    pid_t pid = getpid();
+    char buf[4 * SIZE];
+    printf("pid = %d\n", pid);
+    int redHere = open(fifoname,O_RDONLY);
+    int writHere = open(teacher,O_WRONLY);
+    if (0 > read(redHere, buf, 4 * SIZE)) {
+        ERR("read");
+    }
+    sprintf(buf, "student %d here\n", pid);
+    if (0 > write(writHere, buf, 4 * SIZE)) {
+        printf("%d\n",errno);
+        ERR("write");
+    }
+    printf("%s", buf);
+
+    int k = rand_r(&seed) % 6 + 3;
+    int t = rand_r(&seed) % 400 + 100;
+    msleep(t);
+    int q = rand_r(&seed) % 20 + 1;
+    sprintf(buf, "%d %d", pid, q + k);
+    if (0 > write(writHere, buf, 4 * SIZE)) {
+        ERR("write");
+    }
+    if (0 > read(redHere, buf, 4 * SIZE)) {
+        ERR("read");
+    }
+}
+
+
+int main(int argc, char **argv) {
+    if (argc != 2)
+        usage(argv[0]);
+
+    int n = atoi(argv[1]);
+
+    if (n <= 3 || n > 20)
+        usage(argv[0]);
+
+    srand(time(NULL));
+
+    sethandler(sig_pipe, SIGPIPE);
+
+
+    unsigned int seeds[20];
+    pid_t pids[20];
+    int fds[20];
+    int currentStage[20] = {0};
+    int stagesPoints[4] = {3, 6, 7, 5};
+
+    for (int i = 0; i < n; i++) {
+        seeds[i] = rand();
+    }
+    char teacher[SIZE] = "Teacher";
+    if (mkfifo("Teacher",S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP) < 0) {
+        if (errno != EEXIST) {
+            ERR("mkfifo");
+        }
+    }
+    char fifoNames[20][SIZE];
+    for (int i = 0; i < n; i++) {
+        sprintf(fifoNames[i], "stud%d", i);
+        if (mkfifo(fifoNames[i],S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP) < 0) {
+            if (errno != EEXIST) {
+                ERR("mkfifo");
+            }
+        }
+    }
+
+
+    for (int i = 0; i < n; i++) {
+        pid_t pid = fork();
+        switch (pid) {
+            case 0:
+                work(fifoNames[i], teacher, seeds[i]);
+                exit(EXIT_SUCCESS);
+            case -1:
+                perror("Fork:");
+                exit(EXIT_FAILURE);
+            default:
+                pids[i] = pid;
+        }
+    }
+
+    char msg[4 * SIZE];
+    for (int i = 0; i < n; i++) {
+        fds[i] = open(fifoNames[i],O_WRONLY);
+        sprintf(msg, "Teacher: is %d here\n", pids[i]);
+        write(fds[i], msg, strlen(msg));
+        printf("%s", msg);
+    }
+    int redHere = open(teacher,O_RDONLY);
+    char buf[4 * SIZE];
+
+    int try;
+    int needed;
+    pid_t currentPid;
+    readline(redHere, buf, 4 * SIZE);
+    sscanf(buf, "%d %d", &currentPid, &try);
+    int i = 0;
+    for (i = 0; i < n; i++) {
+        if (pids[i] == currentPid) {
+            break;
+        }
+    }
+    int j = currentStage[i];
+    needed = rand() % 20 + 1 + stagesPoints[j];
+    if (try > needed) {
+        sprintf(buf, "1\n");
+        printf("%d done %d etap", currentPid, j);
+        currentStage[i] += 1;
+    } else {
+        sprintf(buf, "0\n");
+        printf("%d failed %d etap", currentPid, j);
+    }
+    write(fds[i], buf, 4 * SIZE);
+
+
+    return 0;
+}
